@@ -44,6 +44,8 @@
 
 - Run start-all.sh after a host replacement. It restores the machine id from the home backup only when QQ is down, reinstalls missing systemd units, and starts whatever is down.
 
+- Block QQ's official auto-update with an LD_PRELOAD shim. The client polls qqpatch.gtimg.cn for new versions and would silently install them, breaking NapCat, and there is no official switch. The shim (scripts/block-qqpatch.c, built to block-qqpatch.so) makes lookups for exactly that one hostname fail inside QQ only; everything else resolves normally. Pin the client version and keep a known-good backup of the install. The shim is wired into the QQ unit and the start-all.sh fallback, and takes effect at the next QQ start.
+
 - Treat the machine id as the device identity. Back it up to the home backups folder right after the first login. A replaced host gets a random machine id, and the platform sees a new device with an old token and drops the session to QR wait. Restoring the backed-up id lets QQ present the old device identity and log in without a scan.
 
 - Check login health every 10 minutes. On the first API-unreachable check, run start-all.sh exactly once for that outage episode, then verify on the next check. If it is still unreachable, report once and suppress repeats until recovery. The user decides the next step.
@@ -52,7 +54,7 @@
 
 - Never restart QQ while it sits in a clean QR wait, and never add a quick-login flag to it. A failed quick login drags the login page into SMS verification and poisons the QR endpoint until QQ fully restarts.
 
-- Never log in with a password or captcha from automation. Never log in with the same account from a second client while NapCat is online. Never put a second account in the same QQ data directory.
+- Never log in with a saved login or a captcha from automation. Never log in with the same account from a second client while NapCat is online. Never put a second account in the same QQ data directory.
 
 - Treat a fresh QR code as short-lived. It is about 147 by 147 pixels and valid for about 120 seconds. Verify its MD5 against the NapCat cache copy before sending it to the user.
 
@@ -62,7 +64,7 @@
 
 - Run catchup.py dry-run first. It prints missed trigger messages and writes nothing. Add --inject only when you want it to write.
 
-- Pull group history with get_group_msg_history for each known group. Keep only messages that mention the bot through an at mention or the bot number in the text.
+- Pull group history with get_group_msg_history for each known group. Keep only messages that mention the bot through an at mention or the bot number in the text, or that reply to one of the bot messages. A reply carries only the replied message id, so resolve it with get_msg and keep the message only when the replied message was sent by the bot; a failed lookup means the message is skipped, never wrongly kept.
 
 - Pull friend history with get_friend_msg_history for each owner. Keep only incoming messages. Private chats are always answered, so every incoming private message counts.
 
@@ -76,7 +78,7 @@
 
 - Run catchup with --inject once when a keepalive check confirms the bot is back online after an outage episode. A catchup failure does not change the recovery result and never triggers a retry or restart.
 
-- Accept the known limits. Group replies without an at mention are not detected. Only the last count messages per source are fetched, with a default of 50, and pagination depth is untested. Images in missed messages are not pre-downloaded.
+- Accept the known limits. Group replies without an at mention are detected by resolving the replied message with get_msg; if that lookup fails the message is still missed, never wrongly injected. Only the last count messages per source are fetched, with a default of 50, and pagination depth is untested. Images in missed messages are not pre-downloaded.
 
 - Send files with send_file.py. It tries the upload file API first and falls back to a file message segment. Verify the file exists and opens before sending, and say in chat what file was sent.
 
