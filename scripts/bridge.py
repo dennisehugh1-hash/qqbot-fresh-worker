@@ -29,8 +29,8 @@ def history_path(message_type=None):
         active = _json.load(open(Path(__file__).parent.parent / "personas" / "active.json")).get("active")
     except Exception:
         active = "character"
-    if active == "steward":
-        base = Path(__file__).parent.parent / "personas" / "steward"
+    if active == "helper":
+        base = Path(__file__).parent.parent / "personas" / "helper"
     else:
         base = Path(__file__).parent.parent / "personas" / "character"
     if message_type == "group":

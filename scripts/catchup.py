@@ -16,7 +16,8 @@ Dedupe (both must pass, or the message is already handled):
     group -> history-group.jsonl, under each persona's folder.
     Dedupe checks all four files: a message already logged by EITHER
     persona is answered, not missed, so switching personas can never
-    make catchup re-inject a message the other persona already handled.
+    make catchup re-inject a message the other persona already handled
+    (e.g. messages from before a persona switch back).
     --inject still writes the 'in' entry to the ACTIVE persona's file
     matching the message's message_type.
     History entries carry NO message_id, so message_id dedupe alone
@@ -37,8 +38,9 @@ Trigger (wired into the keepalive check, Case A): run --inject once when
 a check confirms the bot is back online after an outage episode.
 
 Limits, known and accepted:
-  - Group replies to the bot without an @ are NOT detected (a reply
-    segment carries only the replied message id, not its sender).
+  - Group replies to the bot without an @ are detected via OneBot
+    get_msg on the replied message id; if that lookup fails the
+    message is still missed, never wrongly injected.
   - Only the last `count` messages per source are fetched (default 50);
     how far back message_seq pagination reaches is untested.
   - Only messages from the last --max-age-secs (default 6h) are
@@ -63,7 +65,7 @@ Also reads BOT_QQ (required), OWNER_QQ, and CATCHUP_GROUPS
 (comma-separated group numbers) from the environment.
 Never prints credential values.
 """
-import argparse, json, os, sys, time, urllib.request
+import argparse, json, os, re, sys, time, urllib.request
 from pathlib import Path
 
 HOME = Path.home()
@@ -92,8 +94,8 @@ def active_history_paths():
         active = json.load(open(QQBOT / "personas" / "active.json")).get("active")
     except Exception:
         active = "character"
-    if active == "steward":
-        base = QQBOT / "personas" / "steward"
+    if active == "helper":
+        base = QQBOT / "personas" / "helper"
     else:
         base = QQBOT / "personas" / "character"
     return {"private": base / "history-private.jsonl",
@@ -105,14 +107,14 @@ def all_history_paths():
     must never be re-injected when the other persona takes over.
     --inject still writes to the ACTIVE persona's files only."""
     return {
-        "steward-private": QQBOT / "personas" / "steward" / "history-private.jsonl",
-        "steward-group": QQBOT / "personas" / "steward" / "history-group.jsonl",
+        "helper-private": QQBOT / "personas" / "helper" / "history-private.jsonl",
+        "helper-group": QQBOT / "personas" / "helper" / "history-group.jsonl",
         "character-private": QQBOT / "personas" / "character" / "history-private.jsonl",
         "character-group": QQBOT / "personas" / "character" / "history-group.jsonl",
     }
 
 def active_history_path():
-    # Legacy single-file helper: steward -> private file, character -> its file.
+    # Legacy single-file helper: helper -> private file, character -> its file.
     return active_history_paths()["private"]
 
 def call(api_base, path, payload, token):
@@ -128,6 +130,27 @@ def history_messages(data):
     if isinstance(data, dict):
         return data.get("messages", []) or []
     return []
+
+REPLY_RE = re.compile(r"\[CQ:reply,id=(\d+)\]")
+
+def is_reply_to_bot(api_base, token, raw):
+    """True if raw_message is a [CQ:reply] to one of the bot's own
+    messages. The reply segment carries only the replied message id,
+    not its sender, so resolve it via OneBot get_msg. Any failure
+    (message not found, API error) returns False: the message is
+    simply not injected, i.e. the old gap, never a false positive."""
+    m = REPLY_RE.search(raw or "")
+    if not m:
+        return False
+    try:
+        d = call(api_base, "get_msg", {"message_id": int(m.group(1))}, token)
+    except Exception:
+        return False
+    if not isinstance(d, dict) or d.get("status") != "ok":
+        return False
+    data = d.get("data") or {}
+    sender = data.get("sender") or {}
+    return str(sender.get("user_id")) == BOT_QQ
 
 def to_bridge_event(rec, now):
     """Map a NapCat history record to the event shape bridge.py writes
@@ -255,8 +278,11 @@ def main():
             raw = str(m.get("raw_message", ""))
             if (str(m.get("user_id")), t, raw) in handled:
                 continue
-            # Only messages that would have triggered a reply: @bot / bot QQ mentioned.
-            if f"[CQ:at,qq={BOT_QQ}]" not in raw and BOT_QQ not in raw:
+            # Only messages that would have triggered a reply: @bot / bot QQ
+            # mentioned, or a reply to one of the bot's own messages
+            # (resolved via get_msg; the reply segment alone carries no sender).
+            if (f"[CQ:at,qq={BOT_QQ}]" not in raw and BOT_QQ not in raw
+                    and not is_reply_to_bot(api_base, token, raw)):
                 continue
             missed.append(to_bridge_event(m, now))
 

@@ -1,83 +1,97 @@
 #!/usr/bin/env bash
-# Start/repair the QQ bot stack: NapCat/QQ + bridge (+ AstrBot, disabled).
-# Usage: bash start-all.sh [--quick]
-#   --quick  quick-login fallback (used by the setsid fallback path;
-#            the systemd path never passes -q to QQ, so this is a
-#            deliberate choice at the call site, not a default).
-#   Idempotent: safe to run any time; skips services already up.
+# Idempotent launcher for the QQ bot stack.
+# Starts whatever is down; safe to run repeatedly. Logs to logs/supervise.log.
 #   /etc/machine-id is restored from a home backup only when QQ is not
 #   up, because a replaced host gets a random id and the platform sees
 #   a new device with an old token and drops the session to QR wait.
+#   Never pass -q (quick login) to QQ: the token is dead on essentially
+#   every QQ restart, and a failed -q drags the login page into SMS
+#   verification and poisons the QR endpoint until QQ fully restarts.
 set -u
-QQBOT="$HOME/workspace/qqbot"
-MACHINE_ID_BACKUP="$QQBOT/backups/machine-id.baseline"
-RUN_DIR="$QQBOT/run"
-mkdir -p "$RUN_DIR"
-LOG="$RUN_DIR/start-all.log"
-log() { echo "[$(date -Is)] $*" | tee -a "$LOG"; }
+BASE="$HOME/workspace/qqbot"
+LOG="$BASE/logs/supervise.log"
+ts() { date '+%F %T'; }
+say() { echo "[$(ts)] $*" >> "$LOG"; }
 
-# --- 0. Is the bridge already up? ---
-if curl -fsS --max-time 2 http://127.0.0.1:6198/ >/dev/null 2>&1; then
-  log "bridge already up (6198), nothing to start"
-  exit 0
-fi
+port_up() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && exec 3>&- 3<&-; }
 
-# --- 1. Is QQ online? (needed for the machine-id restore decision) ---
-QQ_UP=0
-if curl -fsS --max-time 2 http://127.0.0.1:6099/ >/dev/null 2>&1; then
-  QQ_UP=1
-  log "QQ WebUI (6099) already up, skipping machine-id restore"
-fi
+# Services are supervised by systemd (PID 1), NOT spawned from this
+# script's process tree: processes launched inside a short-lived worker
+# run are reaped silently when that run ends, even under setsid.
+# Unit masters live in $BASE/systemd/ (persistent home); the system
+# directory is wiped on host replacement, so re-install whenever missing
+# or outdated and let systemd (Restart=always) own the processes.
+ensure_unit() {
+  local name="$1"
+  if [ -f "$BASE/systemd/$name.service" ] && ! cmp -s "$BASE/systemd/$name.service" "/etc/systemd/system/$name.service" 2>/dev/null; then
+    cp "$BASE/systemd/$name.service" "/etc/systemd/system/$name.service" 2>/dev/null && systemctl daemon-reload 2>/dev/null
+    systemctl enable "$name" >/dev/null 2>&1
+  fi
+}
 
-# --- 2. Machine-id restore (only when QQ is NOT up) ---
-if [ "$QQ_UP" = "0" ]; then
-  CURRENT_ID="$(cat /etc/machine-id 2>/dev/null || echo none)"
-  if [ -f "$MACHINE_ID_BACKUP" ]; then
-    BASELINE_ID="$(cat "$MACHINE_ID_BACKUP")"
-    if [ "$CURRENT_ID" != "$BASELINE_ID" ]; then
-      log "restoring /etc/machine-id from backup (current $CURRENT_ID != baseline $BASELINE_ID)"
-      if sudo -n true 2>/dev/null; then
-        sudo -n cp "$MACHINE_ID_BACKUP" /etc/machine-id 2>/dev/null && log "machine-id restored" || log "machine-id restore failed (sudo cp error)"
-      else
-        log "machine-id restore skipped: no passwordless sudo"
-      fi
-    else
-      log "machine-id already matches backup"
-    fi
+# 0) Device identity: QQ's machine id IS /etc/machine-id verbatim.
+# The system directory is wiped on host replacement but home persists,
+# so a new host gets a new random machine id. Fix: restore the backed-up
+# machine id from home BEFORE QQ starts, so QQ presents the old device
+# identity. Backup lives at $BASE/backups/machine-id.baseline (mode 0600,
+# created from the registered value right after the first login).
+# Safety: never overwrite a live system while QQ is already up (port 6099
+# listening) - in that case log and leave it; the restore happens on the
+# next QQ-down start (i.e. after a host replacement).
+restore_machine_id() {
+  local backup="$BASE/backups/machine-id.baseline"
+  if [ ! -f "$backup" ]; then say "machine-id backup missing - skipping restore"; return 0; fi
+  if [ -f /etc/machine-id ] && cmp -s "$backup" /etc/machine-id; then
+    say "machine-id ok (matches backup)"; return 0
+  fi
+  if port_up 6099; then
+    say "machine-id differs but qq already up - NOT overwriting live system"
+    return 0
+  fi
+  if cp "$backup" /etc/machine-id 2>/dev/null; then
+    chmod 644 /etc/machine-id 2>/dev/null
+    say "machine-id restored from home backup (host replacement)"
   else
-    log "no machine-id backup at $MACHINE_ID_BACKUP; first login will need a QR scan"
+    say "machine-id restore FAILED (no write to /etc)"
+  fi
+}
+restore_machine_id
+
+# 1) Bridge (port 6198)
+if port_up 6198; then say "bridge ok"; else
+  ensure_unit qqbot-bridge
+  if systemctl start qqbot-bridge 2>/dev/null; then say "bridge started (systemd)"; else
+    (setsid python3 "$BASE/bridge/bridge.py" >> "$BASE/logs/bridge.log" 2>&1 < /dev/null &)
+    say "bridge started (setsid fallback)"
   fi
 fi
 
-# --- 3. Install / refresh systemd units from the project tree ---
-SYSTEMD_DIR="$QQBOT/systemd"
-for unit in qqbot-bridge qqbot-qq qqbot-astrbot; do
-  if [ -f "$SYSTEMD_DIR/$unit.service" ]; then
-    if [ ! -f "/etc/systemd/system/$unit.service" ] || ! cmp -s "$SYSTEMD_DIR/$unit.service" "/etc/systemd/system/$unit.service"; then
-      log "installing $unit.service"
-      sudo -n cp "$SYSTEMD_DIR/$unit.service" /etc/systemd/system/ 2>/dev/null && \
-        sudo -n systemctl daemon-reload 2>/dev/null || log "install $unit failed (no sudo)"
-    fi
+# 2) AstrBot panel (port 6185)
+if port_up 6185; then say "astrbot ok"; else
+  ensure_unit qqbot-astrbot
+  if systemctl start qqbot-astrbot 2>/dev/null; then say "astrbot started (systemd)"; else
+    (cd "$BASE" && setsid ./venv/bin/astrbot run >> "$BASE/logs/astrbot-run.log" 2>&1 < /dev/null &)
+    say "astrbot started (setsid fallback)"
   fi
-done
-
-# --- 4. Start services (systemctl first, setsid fallback) ---
-if command -v systemctl >/dev/null 2>&1; then
-  for unit in qqbot-bridge qqbot-qq qqbot-astrbot; do
-    if systemctl is-active --quiet "$unit" 2>/dev/null; then
-      log "$unit already active"
-    else
-      log "starting $unit"
-      systemctl --user start "$unit" 2>/dev/null || sudo -n systemctl start "$unit" 2>/dev/null || log "start $unit failed"
-    fi
-  done
-else
-  log "systemctl missing, falling back to setsid"
-  QUICK_FLAG=""
-  if [ "${1:-}" = "--quick" ]; then
-    QUICK_FLAG="-q ${BOT_QQ:?set BOT_QQ first}"
-  fi
-  pgrep -f "NapCat" >/dev/null || setsid "$HOME/Napcat/opt/QQ/resources/app/app_launcher/napcat/NapCat" $QUICK_FLAG >/dev/null 2>&1 &
-  pgrep -f "bridge.py" >/dev/null || setsid python3 "$QQBOT/bridge/bridge.py" >/dev/null 2>&1 &
 fi
-log "start-all done"
+
+# 3) QQ / NapCat (WebUI port 6099 + OneBot API 3000)
+# QQ is held by systemd (qqbot-qq.service) in a permanent clean QR wait.
+# A QQ started from any worker run dies when that run ends, so only a
+# PID-1 service keeps the clean wait alive. The unit NEVER uses -q.
+if port_up 6099; then say "qq ok"; else
+  ensure_unit qqbot-qq
+  if systemctl is-active -q qqbot-qq 2>/dev/null; then
+    say "qq service active but 6099 down (booting or clean-wait) - leaving alone"
+  elif systemctl start qqbot-qq 2>/dev/null; then
+    say "qq started (systemd clean wait, no -q)"
+  elif [ -x "$HOME/Napcat/opt/QQ/qq" ]; then
+    # Non-systemd fallback only; a worker-started QQ will not survive run end.
+    # Clean wait (no -q, no account argument). LD_PRELOAD blocks QQ's
+    # official auto-update check (see scripts/block-qqpatch.c).
+    (LD_PRELOAD="$BASE/block-qqpatch.so" setsid xvfb-run -a "$HOME/Napcat/opt/QQ/qq" --no-sandbox >> "$BASE/logs/napcat-run.log" 2>&1 < /dev/null &)
+    say "qq started (setsid fallback, clean wait, no -q)"
+  else
+    say "qq MISSING: NapCat install not found"
+  fi
+fi
