@@ -1,21 +1,34 @@
 [Unit]
-Description=QQ client (NapCat) for bot account <BOT_QQ>
+Description=QQ client (NapCat) for bot account <BOT_QQ> - clean QR-wait holder, no quick login
 After=network.target
-Wants=qqbot-bridge.service
+# Restart rate limit: after 3 quick deaths in 15 min the service goes failed
+# and the health hook reports to the user (keys belong in [Unit], not [Service]).
+StartLimitIntervalSec=900
+StartLimitBurst=3
 
 [Service]
 Type=simple
-User=<user>
-WorkingDirectory=%h/Napcat
-# No -q flag: clean QR wait only. A failed -q drags the login page into
-# SMS verification and poisons the QR endpoint until QQ fully restarts.
-# The machine-id restore in start-all.sh (run before this unit) is what
-# keeps a replaced host logged in, not a quick-login flag.
-ExecStart=%h/Napcat/opt/QQ/resources/app/app_launcher/napcat/NapCat
-Restart=always
-RestartSec=10
+WorkingDirectory=%h/workspace/qqbot
 Environment=HOME=%h
-Environment=XDG_RUNTIME_DIR=/run/user/%U
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# Block QQ's official auto-update: the native HotUpdate loop polls
+# https://qqpatch.gtimg.cn/hotUpdate_new and would silently install a new
+# version, breaking NapCat. No official switch exists, so LD_PRELOAD makes
+# that one hostname unresolvable inside QQ only (block-qqpatch.so in home;
+# see scripts/block-qqpatch.c). Takes effect at the next QQ start; a running
+# QQ keeps its old env until it restarts.
+Environment=LD_PRELOAD=%h/workspace/qqbot/block-qqpatch.so
+# NEVER add -q here: the quick-login token is dead on essentially every QQ
+# restart, and a failed -q drags the login page into the SMS-verification
+# state, poisoning the QR endpoint until QQ is fully restarted again.
+ExecStart=/usr/bin/xvfb-run -a %h/Napcat/opt/QQ/qq --no-sandbox
+# Restart, but rate-limited: a self-exiting QQ must not loop forever and keep
+# invalidating the QR the user may be scanning. After 3 quick deaths in 15
+# min the service goes failed and the health hook reports to the user.
+Restart=always
+RestartSec=90
+StandardOutput=append:%h/workspace/qqbot/logs/napcat-run.log
+StandardError=append:%h/workspace/qqbot/logs/napcat-run.log
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

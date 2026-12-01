@@ -8,10 +8,12 @@ User=<user>
 WorkingDirectory=%h/workspace/qqbot/bridge
 ExecStart=%h/workspace/qqbot/bridge/bridge.py
 Restart=always
-RestartSec=5
-# Stdout/stderr land in the unit journal; the hook's debug file and the
+RestartSec=3
+# Stdout/stderr append to the project log; the hook's debug file and the
 # bridge debug-last-post.txt carry the last raw post for diagnosis.
+StandardOutput=append:%h/workspace/qqbot/logs/bridge.log
+StandardError=append:%h/workspace/qqbot/logs/bridge.log
 Environment=BRIDGE_PORT=6198
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target
